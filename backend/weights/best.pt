@@ -1,0 +1,85 @@
+# ===== Detect Inference =====
+_yolo_model = None
+
+def get_yolo():
+    global _yolo_model
+    if _yolo_model is None:
+        from ultralytics import YOLO
+        weight_path = "weights/best.pt"  # ✅ 你训练好的权重
+        _yolo_model = YOLO(weight_path)
+    return _yolo_model
+
+@app.post("/detect/image")
+async def detect_image(file: UploadFile = File(...), user=Depends(require_admin)):
+    # 保存原图
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    raw_path = os.path.join("uploads", f"raw_{ts}.jpg")
+    content = await file.read()
+    with open(raw_path, "wb") as f:
+        f.write(content)
+
+    # 读取图片
+    img = cv2.imdecode(
+        np.frombuffer(content, np.uint8),
+        cv2.IMREAD_COLOR
+    )
+    if img is None:
+        raise HTTPException(400, "Invalid image")
+
+    model = get_yolo()
+    res = model.predict(img, conf=0.25, verbose=False)[0]
+
+    # 类名映射
+    names = res.names  # dict: id -> name
+    helmet_ok = 0
+    vest_ok = 0
+
+    # 统计是否检测到 helmet/vest
+    if res.boxes is not None and len(res.boxes) > 0:
+        cls_ids = res.boxes.cls.cpu().numpy().astype(int).tolist()
+        cls_names = [names[i] for i in cls_ids]
+
+        if "helmet" in cls_names:
+            helmet_ok = 1
+        if "vest" in cls_names or "reflective_vest" in cls_names:
+            vest_ok = 1
+
+    # 违规类型
+    violation = []
+    if helmet_ok == 0:
+        violation.append("未戴安全帽")
+    if vest_ok == 0:
+        violation.append("未穿反光衣")
+
+    result = "合规" if (helmet_ok == 1 and vest_ok == 1) else "违规"
+    violation_type = "+".join(violation) if violation else "无"
+
+    # 生成标注图
+    plot_img = res.plot()  # BGR numpy
+    anno_path = os.path.join("uploads", f"anno_{ts}.jpg")
+    cv2.imwrite(anno_path, plot_img)
+
+    # 写入数据库
+    db = SessionLocal()
+    sql = text("""
+        INSERT INTO detect_record(image_path, helmet_ok, vest_ok, result, violation_type, created_at, user_id)
+        VALUES (:image_path, :helmet_ok, :vest_ok, :result, :violation_type, NOW(), :user_id)
+    """)
+    db.execute(sql, {
+        "image_path": f"/uploads/anno_{ts}.jpg",
+        "helmet_ok": helmet_ok,
+        "vest_ok": vest_ok,
+        "result": result,
+        "violation_type": violation_type,
+        "user_id": user["id"]
+    })
+    db.commit()
+    db.close()
+
+    return {
+        "result": result,
+        "helmet_ok": helmet_ok,
+        "vest_ok": vest_ok,
+        "violation_type": violation_type,
+        "image_url": f"http://127.0.0.1:8000/uploads/anno_{ts}.jpg"
+    }
